@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 S2Arm contributors
+# 01008DD013200000（奥日 2）1.2.1 main 11c33c7c2dbd3c5491841f67495c7ee8。与 5fe46b8ce469468e.tsv 同一加载期竞争。
+# nx-94 在 main+0x3e528 / 0x3e540 / 0x3e580 读取无效节点。0x2d640 在设备 +0x2f88 为零时无锁更新 +0x3068 的有序表，
+# 主线程与渲染线程可能同时追加到同一槽位。五处调用共用键页前的锁，不能只保护崩溃的读取端。
+c	main	24890	veneer	9400236c	adrp:x16	d1004210	d50320bf	d503205f	885ffe11	35ffffd1	52800031	88097e11	35ffff89	bl:2d640	adrp:x16	d1004210	889ffe1f	# bl 0x2d640 加锁：调用方一
+c	main	25030	veneer	94002184	adrp:x16	d1004210	d50320bf	d503205f	885ffe11	35ffffd1	52800031	88097e11	35ffff89	bl:2d640	adrp:x16	d1004210	889ffe1f	# bl 0x2d640 加锁：渲染线程命令流（nx-94）
+c	main	2d33c	veneer	940000c1	adrp:x16	d1004210	d50320bf	d503205f	885ffe11	35ffffd1	52800031	88097e11	35ffff89	bl:2d640	adrp:x16	d1004210	889ffe1f	# bl 0x2d640 加锁：调用方三
+c	main	3539c	veneer	97ffe0a9	adrp:x16	d1004210	d50320bf	d503205f	885ffe11	35ffffd1	52800031	88097e11	35ffff89	bl:2d640	adrp:x16	d1004210	889ffe1f	# bl 0x2d640 加锁：主线程加载（nx-81）
+c	main	35744	veneer	97ffdfbf	adrp:x16	d1004210	d50320bf	d503205f	885ffe11	35ffffd1	52800031	88097e11	35ffff89	bl:2d640	adrp:x16	d1004210	889ffe1f	# bl 0x2d640 加锁：调用方五
