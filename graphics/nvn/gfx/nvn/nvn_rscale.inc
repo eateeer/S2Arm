@@ -24,6 +24,7 @@
 //   - 张量核网络顶替 / DLSS 求值按存储尺寸的比值配 MetalFX：它们读写的放大图先退回原尺寸（nvn_mtl.m dispatch / nvn_dlss.inc dlss_eval）。
 #import <objc/runtime.h>
 
+static int g_rs_adaptive;
 static double g_rs = -1;   // 设定比例（S2A_RES_SCALE；1 = 关）
 static double rs_setting(void) {
     if (g_rs < 0) {
@@ -31,6 +32,8 @@ static double rs_setting(void) {
         if (!(v > 0)) v = 1.0;
         if (v > 4.0) { MLOG("内部分辨率：S2A_RES_SCALE=%s 大于 4，按 4", e); v = 4.0; }   // 大于 1 不再按 1（放大），上限 4
         if (v < 0.25) { MLOG("内部分辨率：S2A_RES_SCALE=%s 小于 0.25，按 0.25", e); v = 0.25; }
+        const char *adaptive = getenv("S2A_ADAPTIVE_RES");
+        g_rs_adaptive = (!e || !*e) && adaptive && !strcmp(adaptive, "1");
         g_rs = v;
         if (v < 1.0) MLOG("内部分辨率：可缩的渲染目标按 %.3f 画（S2A_RES_SCALE；游戏看不见，上屏放大回来）", v);
         else if (v > 1.0) MLOG("内部分辨率：可放大的渲染目标按 %.3f 倍画（S2A_RES_SCALE；游戏看不见，窗口贴图也按倍率画、上屏按存储尺寸取）", v);
@@ -43,7 +46,7 @@ static double rs_setting(void) {
 //   设定比例为 1 时只有这类存储有记录；第一份建出来时 g_rs_over 置 1，rs_on() 从此为真，其余入口照常按每份存储自己的记录走
 static _Atomic int g_rs_over;
 static inline int rs_scaling(void) { return (g_rs < 0 ? rs_setting() : g_rs) != 1.0; }   // 设定了缩放比例（S2A_RES_SCALE ≠ 1）
-static inline int rs_on(void) { return rs_scaling() || atomic_load_explicit(&g_rs_over, memory_order_relaxed); }   // 原为 < 1（只缩小）；有超上限缩建的存储也算
+static inline int rs_on(void) { return rs_scaling() || g_rs_adaptive || atomic_load_explicit(&g_rs_over, memory_order_relaxed); }   // 原为 < 1（只缩小）；有超上限缩建的存储也算
 static inline int rs_up_on(void) { return (g_rs < 0 ? rs_setting() : g_rs) > 1.0; }   // 放大
 // 设备的二维贴图边长上限。Metal 没有查询接口，按苹果的特性表认 GPU 家族：Apple3 起（A9）与 Mac2 是 16384，更早的 8192。g_rs_texmax 非 0 = 单测调小的上限
 static int g_rs_texmax;

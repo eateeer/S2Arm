@@ -100,6 +100,32 @@ static void rs_note_skip(const tex_t *t, const char *why) {
     static int n; if (n++ < 16) MLOG("内部分辨率：渲染目标 ser=%llu %ux%u 格式 %#x 标志 %#x 不缩（%s）", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, t->d.flags, why ? why : "?");
 }
 static double rs_fit_tex(const tex_t *t);   // nvn_mtl.m（超上限缩建的比例）
+// Evaluate completed GPU work once per frame. A compilation stall on the CPU or
+// a few slow frames should not repeatedly resize live attachments.
+typedef struct { int tier, samples, busy, idle, light_windows; } RsPressure;
+static int rs_sample(RsPressure *p, double ms) {
+    if (!(ms > 0 && ms < 100)) return 0;
+    p->busy += ms > 17.5;
+    p->idle += ms < 11.0;
+    if (++p->samples < 120) return 0;
+    int before = p->tier;
+    if (p->busy >= 80 && p->tier < 2) p->tier++;
+    p->light_windows = p->tier && p->idle >= 110 ? p->light_windows + 1 : 0;
+    if (p->light_windows >= 3) { p->tier--; p->light_windows = 0; }
+    p->samples = p->busy = p->idle = 0;
+    return before != p->tier;
+}
+static double rs_adaptive_scale(void) {
+    static RsPressure pressure;
+    static uint64_t last;
+    uint64_t frame = atomic_load(&g_cur_frame);
+    if (frame > 8 && frame != last) {
+        last = frame;
+        if (rs_sample(&pressure, nvn_be_gpu_ms(frame - 8)))
+            MLOG("adaptive resolution: frame %llu, scale %.3f", (unsigned long long)frame, 1.0 - pressure.tier * 0.125);
+    }
+    return 1.0 - pressure.tier * 0.125;
+}
 static void rs_rts(void) {
     if (!rs_on()) {   // 还没有缩放存储：本遍附件里有要超上限缩建、还没建的（第一次开遍时才建），照样往下走，同遍附件跟它的比例
         int any = 0; for (int i = 0; i < R.rt.n && i < 8 && !any; i++) any = R.rt.color[i] && rs_fit_tex(R.rt.color[i]) != 1.0;
@@ -123,7 +149,18 @@ static void rs_rts(void) {
           return;
       }
     }
-    if (!rs_scaling()) return;   // 只有超上限缩建、没设定比例：别的遍不定比例
+    double target = g_rs_adaptive ? rs_adaptive_scale() : 1.0;
+    if (g_rs_adaptive && target == 1.0) {
+        for (int k = 0; k < n; k++) {
+            id<MTLTexture> b = tex_mtl(ts[k]);
+            if (rs_state(b) != RS_SCALED) continue;
+            id<MTLTexture> restored = rs_rescale_to(b, 1.0, "adaptive resolution");
+            // Returning to native by choice does not blacklist this texture.
+            if (restored) rs_set_info(restored, RS_NONE, 0, 0, 1.0);
+        }
+        return;
+    }
+    if (!g_rs_adaptive && !rs_scaling()) return;   // 只有超上限缩建、没设定比例：别的遍不定比例
     for (int k = 0; k < n; k++) {
         id<MTLTexture> b = tex_mtl(ts[k]); int st = rs_state(b);
         if (!b) continue;
@@ -141,6 +178,9 @@ static void rs_rts(void) {
         id<MTLTexture> b = tex_mtl(ts[k]); int st = rs_state(b);
         if (!b) continue;
         if (block) { if (st == RS_SCALED) rs_rescale(b, 0, "同一遍有不缩的附件"); else if (st == RS_NONE) { rs_set_info(b, RS_BLACK, 0, 0, 1.0); rs_why_note(g_rs_skip_why, "同一遍有不缩的附件"); } }   // 覆盖面读数（自己可缩、被同遍附件带成不缩的也计）
+        else if (g_rs_adaptive) {
+            if (rs_of(b) != target && !rs_rescale_to(b, target, "adaptive resolution")) block = 1;
+        }
         else if (st == RS_NONE && !rs_rescale(b, 1, NULL)) block = 1;   // 换存储失败（rs_rescale 已把它记成不缩）
     }
     // 同一遍里有附件没缩成：已缩的附件退回原尺寸，同一遍的附件尺寸必须一致（11-09 #312：颜色目标缩放拷贝失败、深度照样缩到一半，同遍尺寸不一，iPhone 上闪粉色块）

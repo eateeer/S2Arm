@@ -216,6 +216,15 @@ int main(int argc, char **argv) {
     static const struct { const char *name, *env; int num, den; } modes[] = {{"scaled", "0.5", 1, 2}, {"off", "1", 1, 1}, {"up", "2", 2, 1}, {"frac", "1.5", 3, 2}};
     int mode = -1; for (int k = 0; argc == 2 && k < 4; k++) if (!strcmp(argv[1], modes[k].name)) mode = k;
     if (mode < 0) { fprintf(stderr, "用法：t_nvn_rscale scaled | off | up | frac\n"); return 2; }
+    RsPressure pressure = {0};
+    for (int k = 0; k < 120; k++) REQUIRE(!rs_sample(&pressure, k % 4 ? 12 : 22));
+    for (int k = 0; k < 360; k++) rs_sample(&pressure, 21);
+    REQUIRE(pressure.tier == 2);
+    for (int k = 0; k < 360; k++) REQUIRE(!rs_sample(&pressure, k % 2 ? -1 : 300));
+    for (int k = 0; k < 359; k++) REQUIRE(!rs_sample(&pressure, 9));
+    REQUIRE(rs_sample(&pressure, 9) && pressure.tier == 1);
+    for (int k = 0; k < 360; k++) rs_sample(&pressure, 9);
+    REQUIRE(pressure.tier == 0);
     NUM = modes[mode].num; DEN = modes[mode].den; on = NUM != DEN; keep_going = getenv("T_NVN_RSCALE_ALL") != NULL; if (keep_going) setvbuf(stdout, NULL, _IONBF, 0);
     setenv("S2A_RES_SCALE", modes[mode].env, 1);
     // 手写着色器的管线不进用户的着色器 / 管线记录（同 t_nvn_lc_order）
