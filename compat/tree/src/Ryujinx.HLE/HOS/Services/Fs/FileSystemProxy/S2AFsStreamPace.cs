@@ -23,6 +23,8 @@ namespace Ryujinx.HLE.HOS.Services.Fs.FileSystemProxy
     static class S2AFsStreamPace
     {
         internal const long BytesPerSecond = 100_000_000;
+        private const long ProtectedPacedBytes = (20L << 20) - StreamMinBytes;
+        private static readonly bool FastBulk = OperatingSystem.IsMacOS() && Environment.GetEnvironmentVariable("S2A_FS_BULK_READ") == "1";
         internal const long SmallMax = 256 * 1024;
         internal const long StreamMinBytes = 2L << 20;
         internal const long SleepMinTicksDiv = 1000;   // 欠账满 1 ms 才睡（Thread.Sleep 的粒度），不够的累到下次
@@ -31,6 +33,8 @@ namespace Ryujinx.HLE.HOS.Services.Fs.FileSystemProxy
         internal struct State
         {
             public object Owner;
+            public long LastRead;
+            public long Protected;
             public long End;       // 上一次读的结束偏移
             public long Bytes;     // 这条流连续小块顺序读累计字节（含开头那次）
             public long Next;      // 按速度，这条流下一次读最早可以完成的时刻（Stopwatch 刻度）
@@ -40,9 +44,19 @@ namespace Ryujinx.HLE.HOS.Services.Fs.FileSystemProxy
         [ThreadStatic] private static long t_pending;
 
         // 纯函数（单测直接调）：记一次成功的读，返回这次读完之后应再等的刻度数（0 = 不等）
-        internal static long Account(ref State s, object owner, long offset, long length, long now, long frequency)
+        internal static long Account(ref State s, object owner, long offset, long length, long now, long frequency, bool fastBulk = false)
         {
             bool sequential = length > 0 && length <= SmallMax && ReferenceEquals(owner, s.Owner) && offset == s.End;
+
+            if (fastBulk)
+            {
+                // 同一加载线程会在存储中跳到下一个资源。只累计真正限速的部分，小块随机读不会消耗保护额度。
+                if (!ReferenceEquals(owner, s.Owner) || now - s.LastRead >= frequency / 10)
+                {
+                    s.Protected = 0;
+                }
+                s.LastRead = now;
+            }
 
             s.Owner = owner;
             s.End = offset + Math.Max(length, 0);
@@ -63,7 +77,11 @@ namespace Ryujinx.HLE.HOS.Services.Fs.FileSystemProxy
                 return 0;
             }
 
-            s.Next = Math.Max(s.Next, now) + paced * frequency / BytesPerSecond;
+            // 2 MiB 起算门槛加 18 MiB 原速额度，保留影片一次预读 20 MiB 的时序。
+            long normal = fastBulk ? Math.Min(paced, ProtectedPacedBytes - s.Protected) : paced;
+            if (fastBulk) s.Protected += normal;
+            s.Next = Math.Max(s.Next, now) + normal * frequency / BytesPerSecond
+                + (paced - normal) * frequency / (8 * BytesPerSecond);
             long wait = s.Next - now;
 
             return wait >= frequency / SleepMinTicksDiv ? wait : 0;
@@ -72,13 +90,13 @@ namespace Ryujinx.HLE.HOS.Services.Fs.FileSystemProxy
         // IStorage / IFile 的 Read 成功后调：只记账，不睡（调用方可能还持着会话锁）
         public static void Note(object owner, long offset, long length)
         {
-            long wait = Account(ref t_state, owner, offset, length, Stopwatch.GetTimestamp(), Stopwatch.Frequency);
+            long wait = Account(ref t_state, owner, offset, length, Stopwatch.GetTimestamp(), Stopwatch.Frequency, FastBulk);
 
             if (wait > 0)
             {
                 if (t_pending == 0 && Interlocked.Exchange(ref s_firstLogged, 1) == 0)
                 {
-                    Logger.Info?.Print(LogClass.ServiceFs, $"流式读限流：开始（{owner.GetType().Name}，线程 {Environment.CurrentManagedThreadId}，每次 {length} 字节、偏移 0x{offset:X}），按 {BytesPerSecond / 1_000_000} MB/s 记账");
+                    Logger.Info?.Print(LogClass.ServiceFs, $"流式读限流：开始（{owner.GetType().Name}，线程 {Environment.CurrentManagedThreadId}，每次 {length} 字节、偏移 0x{offset:X}），按 {BytesPerSecond / 1_000_000} MB/s 记账，长流加速 {FastBulk}");
                 }
 
                 t_pending = Math.Min(t_pending + wait, Stopwatch.Frequency / PendingMaxTicksDiv);

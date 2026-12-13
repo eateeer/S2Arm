@@ -67,6 +67,24 @@ namespace S2A.Services.Tests
             for (int i = 0; i < 32; i++) sum += S2AFsStreamPace.Account(ref s, a, i * 65536L, 65536, 0, F);
             Row("64 KB 连续读整个 2 MB 文件的等待合计", "0", sum.ToString());
 
+            s = new S2AFsStreamPace.State();
+            now = 0;
+            for (int i = 0; i < 320; i++) now += S2AFsStreamPace.Account(ref s, a, i * 65536L, 65536, now, F, true);
+            Row("加速模式前 20 MiB 仍按原速保护视频预读", "188743680", now.ToString());
+            long start = now;
+            for (int i = 320; i < 1920; i++) now += S2AFsStreamPace.Account(ref s, a, i * 65536L, 65536, now, F, true);
+            Row("之后连续 100 MiB 记账约 131 ms", "是", Math.Abs(now - start - 131072000) < F / 1000 ? "是" : "否");
+            Row("跳读后重新计算连续读取长度", "0", S2AFsStreamPace.Account(ref s, a, 0, 65536, now, F, true).ToString());
+            for (int i = 1; i < 33; i++) now += S2AFsStreamPace.Account(ref s, a, i * 65536L, 65536, now, F, true);
+            Row("同批次跨片段共享已保护的额度", "0", S2AFsStreamPace.Account(ref s, a, 33 * 65536L, 65536, now, F, true).ToString());
+            foreach (object owner in new[] { a, b })
+            {
+                if (owner == a) now += F;
+                for (int i = 0; i < 33; i++) now += S2AFsStreamPace.Account(ref s, owner, i * 65536L, 65536, now, F, true);
+                Row(owner == a ? "停读后恢复原速" : "换文件恢复原速", "1310720", S2AFsStreamPace.Account(ref s, owner, 33 * 65536L, 65536, now, F, true).ToString());
+                for (int i = 34; i < 400; i++) now += S2AFsStreamPace.Account(ref s, owner, i * 65536L, 65536, now, F, true);
+            }
+
             return bad == 0 ? 0 : 1;
         }
     }

@@ -540,6 +540,7 @@ void s2a_mac_profile_defaults(void) {
             setenv("DM_PSO_BG_THREADS", "5", 0);
             setenv("DM_NVN_UNBIND_DEFER", "1", 0);
             setenv("S2A_ADAPTIVE_RES", "1", 0);
+            setenv("S2A_FS_BULK_READ", "1", 0);
         }
     }
 }
