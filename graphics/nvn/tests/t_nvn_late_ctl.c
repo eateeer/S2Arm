@@ -53,6 +53,26 @@ int main(void) {
     uint8_t key2[8] = {0}; prog_key(&prog2.p, 0, key2); hex(key2, got);
     CHECK(!memcmp(key2, md, 8), "② 同内容控制段的第二个程序：期望 %s，得到 %s", want, got);
 
+    // Unity copies NVNprogram by value. The same destination can hold successive
+    // programs, and the original can be finalized before the first draw.
+    {
+        NVNT_nvnProgramFinalize finalize = (NVNT_nvnProgramFinalize)h_nvnBootstrapLoader("nvnProgramFinalize");
+        if (!finalize) return 1;
+        __typeof__(prog) copy = prog;
+        uint8_t copied[8] = {0}, second[CC_SHA256_DIGEST_LENGTH];
+        CHECK(prog_key(&copy.p, 0, copied) && !memcmp(copied, md, 8), "首次复制后着色器键不符");
+        memcpy(ctl, orig, 0x880);
+        ctl[0x80] ^= 1;
+        CC_SHA256_Init(&c); CC_SHA256_Update(&c, ctl, 0x880); CC_SHA256_Update(&c, code, 64); CC_SHA256_Final(second, &c);
+        CHECK(set(&prog.p, 1, &sd), "重新设置程序失败");
+        memset(ctl, 0x5a, 0x880);
+        copy = prog;
+        finalize(&prog.p);
+        CHECK(prog_key(&copy.p, 0, copied) && !memcmp(copied, second, 8), "副本复用地址后错误沿用前一程序的键");
+        memcpy(&copy, &prog2, sizeof copy);
+        CHECK(prog_key(&copy.p, 0, copied) && !memcmp(copied, md, 8), "再次复制后错误沿用旧键");
+    }
+
     // ③ Switch 2
     {
         char np[] = "/tmp/t_nvn_late_ctl_npdm.XXXXXX"; int fd = mkstemp(np); uint8_t npdm[0x80 + 0x304] = {0};
