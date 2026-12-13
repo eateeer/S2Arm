@@ -2731,7 +2731,40 @@ static uint64_t gw_pending_fence_ex(uint64_t lo, uint64_t hi, int include_ifw, u
 }
 static uint64_t gw_pending_fence(uint64_t lo, uint64_t hi, unsigned *reason) { return gw_pending_fence_ex(lo, hi, 1, reason); }
 static int gw_live(uint64_t lo, uint64_t hi) { return gw_pending_fence_ex(lo, hi, 1, NULL) != 0; }
-static int gw_live_non_ifw(uint64_t lo, uint64_t hi) { return gw_pending_fence_ex(lo, hi, 0, NULL) != 0; }
+// Repeated pass breaks for one committed writer can reload the same attachments
+// hundreds of times. Spend at most one wait per frame, only for deferred updates.
+// A timeout or a failed command buffer must keep the original GPU path.
+static int ubp_wait_due(uint64_t frame, uint64_t fence) {
+    static uint64_t seen_frame, seen_fence, waited_frame = UINT64_MAX;
+    static unsigned hits;
+    if (waited_frame == frame || !fence || fence > g_fence) return 0;
+    if (seen_frame != frame || seen_fence != fence) {
+        seen_frame = frame;
+        seen_fence = fence;
+        hits = 0;
+    }
+    // On consecutive submissions in a burst, avoid paying seven more full
+    // attachment stores and reloads before protecting the next render pass.
+    static uint64_t waited_fence;
+    int burst = frame && waited_frame == frame - 1 && fence == waited_fence + 1;
+    if (!burst && ++hits < 8) return 0;
+    waited_fence = fence;
+    waited_frame = frame;
+    return 1;
+}
+static int gw_live_non_ifw(uint64_t lo, uint64_t hi) {
+    uint64_t fence = gw_pending_fence_ex(lo, hi, 0, NULL);
+    if (!fence) return 0;
+    if (!g_nubd || atomic_load(&g_last_commit_error)) return 1;
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *value = getenv("DM_NVN_UBP_COALESCE");
+        enabled = !(value && !strcmp(value, "0"));
+    }
+    if (!enabled || !ubp_wait_due(atomic_load(&g_cur_frame), fence)) return 1;
+    if (!nvn_be_wait(fence, 32000000ull) || atomic_load(&g_last_commit_error)) return 1;
+    return gw_pending_fence_ex(lo, hi, 0, NULL) != 0;
+}
 // The submission's GPU writes go into the page table with its fence (nvn_be_sub_commit)
 // In-flight inline uniform updates (#41): an earlier submission still running on the GPU has not landed its inline updates in memory yet, so a partial shadow made from memory
 //   would miss them. They used to go into the page table like any GPU write, and the shadow was refused while that submission ran: once the GPU fell one frame behind, every

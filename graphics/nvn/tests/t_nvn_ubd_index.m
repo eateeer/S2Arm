@@ -395,6 +395,22 @@ int main(void) { @autoreleasepool {
         CHECK(ok_nonifw == 0 && g_ubp_why[2] == why2_0 + 1,
               "⑭(1b 负对照) 在途非 ifw 写（gw_put）仍拒 ubp_get（ok=%d why2 +%llu）", ok_nonifw, (unsigned long long)(g_ubp_why[2] - why2_0));
 
+        uint64_t saved_fence = g_fence;
+        g_fence = 15;
+        for (int i = 0; i < 10; i++) CHECK(!ubp_wait_due(100, 16), "⑭(1c) 不等未提交的写");
+        for (int i = 0; i < 7; i++) CHECK(!ubp_wait_due(100, 14), "⑭(1c) 少量冲突不等");
+        for (int i = 0; i < 7; i++) CHECK(!ubp_wait_due(100, 15), "⑭(1c) 不同栅栏不累加");
+        CHECK(ubp_wait_due(100, 15), "⑭(1c) 同一栅栏第八次冲突等一次");
+        for (int i = 0; i < 10; i++) CHECK(!ubp_wait_due(100, 14), "⑭(1c) 同一帧不重复等");
+        for (int i = 0; i < 7; i++) CHECK(!ubp_wait_due(101, 15), "⑭(1c) 下一帧重新计数");
+        CHECK(ubp_wait_due(101, 15), "⑭(1c) 下一帧可再次等");
+        g_fence = 16;
+        CHECK(ubp_wait_due(102, 16), "⑭(1c) 连续帧连续栅栏保护第一遍");
+        CHECK(!ubp_wait_due(102, 16), "⑭(1c) 连续帧也仅等待一次");
+        g_fence = 17;
+        CHECK(!ubp_wait_due(104, 17), "⑭(1c) 间隔一帧后不再提前等");
+        g_fence = saved_fence;
+
         pend_reset(); memset(g_gw, 0, sizeof g_gw); memset(g_gw_wide, 0, sizeof g_gw_wide); g_gw_all = 0; g_done = 20;
         uint64_t W_hit = (uint64_t)(uintptr_t)pm + 0x80000;   // 512 KB（128 页 > SBW_PAGES=64），落在 pm 内便于做重叠负对照
         sbw_note(W_hit, 512u << 10, SBW_GPU);
