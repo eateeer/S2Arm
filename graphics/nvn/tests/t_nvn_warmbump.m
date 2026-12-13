@@ -65,6 +65,8 @@ int main(void) {
 
         next = 0; warm_urgent_index(mk());
         warm_bump("c", "z");
+        warm_bump("c", "z");   // 登记和首绘都在工人领行之前
+        ck(g_wu_q.count == 2, "② 同一对在领行前登记两次，急件队列只放一份");
         NSString *s1 = seq(&next, 3);
         warm_bump("c", "z");   // 2 3 已领：不重复入队
         warm_bump("e", "v");
@@ -93,6 +95,6 @@ int main(void) {
         ck(!dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC)) && atomic_load(&got) == 0, "④ 首遇等完：工人放行，领第 0 行");
         ck(atomic_load(&g_fu_yield_n) == 1 && atomic_load(&g_fu_yield_ns) > 0, "④ 计数：让路 1 次、累计 > 0");
     }
-    printf(bad ? "✗ t_nvn_warmbump：%d 项不通\n" : "✓ t_nvn_warmbump：9 项全过\n", bad);
+    printf(bad ? "✗ t_nvn_warmbump：%d 项不通\n" : "✓ t_nvn_warmbump：全部通过\n", bad);
     return bad ? 1 : 0;
 }

@@ -39,6 +39,8 @@ static NSString *const source = @"#include <metal_stdlib>\nusing namespace metal
 "vertex VO main0(VI in [[stage_in]]) { VO o; o.p = float4(in.m_0.xy, 0, 1); o.a = in.m_0; return o; }\n"
 "struct F0 { float4 a [[user(locn0)]]; };\n"
 "fragment float4 fa(F0 i [[stage_in]]) { return i.a; }\n"
+"constant bool s2a_pb0_c [[function_constant(100)]];\n"
+"fragment float4 fpb(F0 i [[stage_in]]) { return is_function_constant_defined(s2a_pb0_c) && s2a_pb0_c ? i.a.zyxw : i.a; }\n"
 // ⑤ 的编码自检：无顶点输入、常量色
 "vertex float4 ck_v(uint v [[vertex_id]]) { float2 p[3] = {float2(-1, -1), float2(3, -1), float2(-1, 3)}; return float4(p[v], 0, 1); }\n"
 "fragment float4 ck_f() { return float4(0.5, 0.25, 0.25, 1); }\n";
@@ -128,6 +130,8 @@ static int run(int hybrid) {
     vs->fnpfx = @"s0123456789abcdef_";   // 当作合批键：_b 的函数带前缀（vs->fn 已直接给），_bp 逐键编不带
     if (hybrid) { id<MTLFunction> pf = pull_fn(vs);
         VERIFY(pf && [pf.name isEqual:@"main0"] && vs->pfn_state == 1, "⓪ 合批键的拉取库从库目录载入：入口 %s（期望 main0）、状态 %d（期望 1）", pf.name.UTF8String ?: "-", vs->pfn_state); REQUIRE(pf); }
+    // 缓存键引用常驻着色器的地址。让后面的归档用例也不能复用这个地址。
+    __attribute__((objc_precise_lifetime)) NvShader *pbfs = nil;
     NvProg *pr = [NvProg new]; pr->sh[0] = vs; pr->sh[1] = fs;
     // 顶点数据：池里 3 个 RGBA32F 顶点，流 0 基址故意不按 4 对齐（+2）
     static uint8_t *pool; REQUIRE(!posix_memalign((void **)&pool, 16384, 65536)); memset(pool, 0, 65536); nvn_be_pool_add(pool, 65536);
@@ -185,19 +189,49 @@ static int run(int hybrid) {
         cd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float; id<MTLRenderPipelineState> cps = [g_dev newRenderPipelineStateWithDescriptor:cd error:&e]; REQUIRE(cps);
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:4 height:4 mipmapped:NO];
         td.usage = MTLTextureUsageRenderTarget; td.storageMode = MTLStorageModeShared;
-        uint16_t px[3][4]; id<MTLRenderPipelineState> pss[3] = {cps, ps2, ps4};
+        pbfs = shader(lib, @"fpb", "4444444444444444_b", 1);
+        pbfs->pb_av = 1; pbfs->pb_av_done = 1;
+        pbfs->fn = [lib newFunctionWithName:@"fpb" constantValues:[MTLFunctionConstantValues new] error:&e]; REQUIRE(pbfs->fn);
+        pso_key pbk = k2; pbk.fs = (__bridge void *)pbfs; pbk.blend_en = 1;
+        REQUIRE(pso_pb_eff(&pbk, pbfs, 0, 0) == 1);
+        unsigned counts[256] = {0}; counts[1] = 4; counts[3] = 4;
+        VERIFY(!pairpre_majority(counts, 8) && !pairpre_majority(counts, 4), "⑤ 无多数或历史太短时不猜");
+        counts[3]++;
+        pso_key predicted; pairpre_key(&predicted, vs, pbfs, pairpre_majority(counts, 9));
+        VERIFY(predicted.blend_en == 1, "⑤ 多数掩码 3 按片元能力裁为 1");
+        int built = hybrid_prebuild(&predicted, vs, pbfs);
+        VERIFY(built == 1, "⑤ 可编程混合基础管线预建 %d（期望 1）", built); REQUIRE(built == 1);
+        // 基础在首次探测与开始等待之间完成，不能丢唤醒。精确任务被闸住，仍要拿到可画的管线。
+        pbase_key watch = pbase_key_of(pso_desc(&pbk, vs, pbfs, nil, 0), vs, pbfs, 1);
+        g_pp_test_hold = dispatch_semaphore_create(0);
+        pso_pend_kick(&pbk, vs, pbfs);
+        int late = 0; g_pso_pull = 0;
+        id pbps = pso_pend_take_with_base(&pbk, &late, 1, &watch);
+        int pending = pso_pend_state(&pbk);
+        dispatch_semaphore_signal(g_pp_test_hold); g_pp_test_hold = nil;
+        VERIFY(pbps && !late && g_pso_pull && pending == 1, "⑤ 等待时基础先就绪，绘制不跳过，精确管线保持在队");
+        REQUIRE(pbps);
+        id finished = pso_pend_take(&pbk, &late, 0);
+        VERIFY(finished && !late && finished != pbps && !pso_pend_state(&pbk), "⑤ 精确任务完成后仍可取回");
+        g_pso_pull = 0;
+        MTLRenderPipelineDescriptor *exact = pso_desc(&pbk, vs, pbfs, nil, 0);
+        id pbexact = [g_dev newRenderPipelineStateWithDescriptor:exact error:&e]; REQUIRE(pbexact);
+        pso_key plain = pbk; plain.blend_en = 0;
+        REQUIRE(hybrid_prebuild(&plain, vs, pbfs) == 1);
+        id plainps = hybrid_get(&plain, vs, pbfs); REQUIRE(plainps);
+        uint16_t px[6][4]; id<MTLRenderPipelineState> pss[6] = {cps, ps2, ps4, pbps, pbexact, plainps};
         id<MTLBuffer> lb = [g_dev newBufferWithLength:sizeof L options:MTLResourceStorageModeShared]; pull_layout_fill(&L, vs); memcpy(lb.contents, &L, sizeof L);
         S.attr[0] = a0; S.vbuf[0] = b0; S.stream[0].stride = st0;
         id<MTL4CommandQueue> q = [g_dev newMTL4CommandQueue]; id<MTL4CommandAllocator> ca = [g_dev newCommandAllocator];
         id<MTLResidencySet> rs = [g_dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&e]; REQUIRE(rs);
         [rs addAllocation:lb]; [rs addAllocation:(__bridge id<MTLBuffer>)mb]; [rs addAllocation:(__bridge id<MTLBuffer>)mba]; [rs addAllocation:(__bridge id<MTLBuffer>)mbh];   // 顶点数据在后端登记池子的那个缓冲里（mtl_gpu_addr 给的），不在别处
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 6; i++) {
             id<MTLTexture> t = [g_dev newTextureWithDescriptor:td]; [rs addAllocation:t]; [rs commit];
             id<MTL4CommandBuffer> cb = [g_dev newCommandBuffer]; [cb beginCommandBufferWithAllocator:ca]; [cb useResidencySet:rs];
             MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new]; rp.colorAttachments[0].texture = t; rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
             id<MTL4RenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
             MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount = 31; id<MTL4ArgumentTable> at = [g_dev newArgumentTableWithDescriptor:ad error:&e]; REQUIRE(at);
-            if (i) [at setAddress:(i == 1 ? lb.gpuAddress : gpua) atIndex:16];   // 拉取：布局块；精确：流 0 = VB_SLOT(0) = 16
+            if (i) [at setAddress:(i == 2 || i == 4 ? gpua : lb.gpuAddress) atIndex:16];   // 拉取：布局块；精确：流 0 = VB_SLOT(0) = 16
             [en setArgumentTable:at atStages:MTLRenderStageVertex]; [en setRenderPipelineState:pss[i]];
             [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [en endEncoding]; [cb endCommandBuffer];
             id<MTLSharedEvent> ev = [g_dev newSharedEvent]; [q commit:&cb count:1]; [q signalEvent:ev value:1]; REQUIRE([ev waitUntilSignaledValue:1 timeoutMS:30000]);   // GPU 完成等待上限 30 秒（原 5 秒）
@@ -205,6 +239,9 @@ static int run(int hybrid) {
         }
         VERIFY(px[0][0] == 0x3800 && px[0][1] == 0x3400 && px[0][2] == 0x3400 && px[0][3] == 0x3c00, "⑤ 编码自检（常量色三角形）：%04x %04x %04x %04x（期望 3800 3400 3400 3c00）", px[0][0], px[0][1], px[0][2], px[0][3]);
         static const uint16_t want[4] = {0xb400, 0x3400, 0x3400, 0x3c00};
+        static const uint16_t blended[4] = {0x3400, 0x3400, 0xb400, 0x3c00};
+        VERIFY(!memcmp(px[3], blended, sizeof blended) && !memcmp(px[4], blended, sizeof blended) &&
+               !memcmp(px[5], want, sizeof want), "⑤ 混合开关按目标分键：开启时与精确管线像素一致，关闭时复原");
         VERIFY(!memcmp(px[1], want, sizeof want) && !memcmp(px[2], want, sizeof want), "⑤ 拉取管线（RGBA16F、流基址余 2）/ 精确管线（RGBA32F）画出的像素：%04x %04x %04x %04x / %04x %04x %04x %04x（期望都 b400 3400 3400 3c00）",
                px[1][0], px[1][1], px[1][2], px[1][3], px[2][0], px[2][1], px[2][2], px[2][3]);
     }

@@ -1966,6 +1966,10 @@ typedef struct srec {
     uint64_t bytes, rbytes, frame;   // host bytes of the blocks / of the records; frame of release
     uint8_t *begin;             // its handle (first record), registered in g_shh once ended
     uintptr_t dev0;             // 首记录在游戏命令内存里的设备地址（真机上的句柄值）；借宿主窗口录的为 0（没有可靠地址）
+#if TARGET_OS_OSX
+    uint64_t single_stage;
+    int predict_pairs;
+#endif
 } srec;
 static pthread_mutex_t g_sh_mu = PTHREAD_MUTEX_INITIALIZER;
 static sblk *g_sh_free[SH_NCLS];
@@ -2219,6 +2223,9 @@ static uint8_t *cmd_alloc_cb(cmd_t *o, uint32_t op, uint32_t size, int cb_ok) {
                         op, (void *)o, (int)o->recording, (unsigned long long)g_frame, (unsigned long long)k);
         put_hdr(scratch, op, size); return scratch;
     }
+#if TARGET_OS_OSX
+    if (op == OP_DRAW || op == OP_DRAW_IDX || op == OP_CALL) r->single_stage = 0;
+#endif
     uint32_t dv = dev_bytes(op, size);
     for (int tries = 0; o->gcur + dv > o->gend; tries++) {
         if (!o->cb || tries == 2 || (!cb_ok && (o->gend || o->gvirt))) { cmd_lend(o, dv); break; }   // a copy into a buffer never given memory still asks: its window anchors the recording
@@ -2300,6 +2307,9 @@ NVN(nvnCommandBufferBeginRecording, void, NVNcommandBuffer *c) {
     if (o->recording) { uint64_t k = atomic_fetch_add(&g_rec_reenter_n, 1) + 1; if (k <= 8) LOG("【红】 BeginRecording re-entered on command buffer %p (frame %llu, case %llu of the first 8)", (void *)o, (unsigned long long)g_frame, (unsigned long long)k); if (o->rec) sh_end(o); }
     srec *r = calloc(1, sizeof *r); if (!r) die("NVN command recording: no memory for a recording");
     r->iv = r->ivs; r->civ = 2; r->open = 1; r->glo = o->gcur;
+#if TARGET_OS_OSX
+    r->predict_pairs = getenv("DM_NVN_PSO_PROFILE") != NULL;
+#endif
     pthread_mutex_lock(&g_sh_mu); r->prev = g_sh_all.prev; r->next = &g_sh_all; g_sh_all.prev->next = r; g_sh_all.prev = r; g_sh_nlive++; pthread_mutex_unlock(&g_sh_mu);
     o->rec = r; o->cur = o->end = NULL; o->begin = NULL;
     if (hle_snap_saving()) { pthread_mutex_lock(&g_snap_rec_mu); nvn_hm_put(&g_snap_rec_owner, &r, o); pthread_mutex_unlock(&g_snap_rec_mu); }
@@ -2473,12 +2483,41 @@ NVN(nvnCommandBufferSetViewports, void, NVNcommandBuffer *c, int first, int n, c
 }
 NVN(nvnCommandBufferSetScissor, void, NVNcommandBuffer *c, int x, int y, int w, int h) { *REC(c, OP_SCISSOR, p_scissor) = (p_scissor){x, y, w, h}; }
 NVN(nvnCommandBufferSetDepthRange, void, NVNcommandBuffer *c, float n, float f) { *REC(c, OP_DEPTH_RANGE, p_depth_range) = (p_depth_range){n, f}; }
+#if TARGET_OS_OSX
+// 分开登记的阶段在录命令时才有配对线索。只用同一段录制的相邻绑定提示后台，
+// 不改回放状态；实际阶段由后端的着色器映射表确认。
+static void predict_bound_pair(srec *r, const prog_t *program, int stages) {
+    if (!r || !r->predict_pairs) return;
+    if (!program || program->nstage != 1 || !(stages & 3)) { r->single_stage = 0; return; }
+    uint64_t first = r->single_stage, second = program->serial;
+    r->single_stage = second;
+    if (!first || !second || first == second) return;
+    // 重复绘制不反复格式化键、分配字符串或进预取队列的锁。
+    static _Thread_local struct { uint64_t a, b; } seen[1024];
+    unsigned slot = ps_hash(first ^ (second << 1)) & 1023;
+    if (seen[slot].a == first && seen[slot].b == second) return;
+    uint8_t pair[2][8], keys[6][8], ok;
+    if (!nvn_prog_snap_get(first, keys, &ok, NULL) || !(ok & 1)) return;
+    memcpy(pair[0], keys[0], 8);
+    if (!nvn_prog_snap_get(second, keys, &ok, NULL) || !(ok & 1)) return;
+    memcpy(pair[1], keys[0], 8);
+    seen[slot].a = first; seen[slot].b = second;
+    nvn_be_pair_prefetch((const uint8_t (*)[8])pair, 2);
+}
+#endif
 NVN(nvnCommandBufferBindProgram, void, NVNcommandBuffer *c, const NVNprogram *p, int stages) {
     // 只录程序身份（见 nvn_obj.h p_bind_program_id）；程序内容与键按序号进快照表（prog_snap_put），回放用 bind_program_rec 还原
     const prog_t *o = (const prog_t *)p;
     stages = nvn2_stage_bits(stages);   // NVN2 任务 / 网格位 0x40 / 0x80 → 宿主阶段 3 / 4 的位（nvn2_cmd.h）
     *REC(c, OP_BIND_PROGRAM, p_bind_program_id) = (p_bind_program_id){o, o ? o->serial : 0, stages, 0};
+#if TARGET_OS_OSX
+    predict_bound_pair(CB(c)->rec, o, stages);
+#endif
     if (!o) return;
+#if defined(__APPLE__)
+    // Only old recordings may still need to populate the snapshot from the address table.
+    if (o->serial && nvn_prog_snap_get(o->serial, NULL, NULL, NULL)) return;
+#endif
     prog_t snap; memcpy(&snap, o, sizeof snap);
     uint8_t keys[6][8], kok = 0, stage[6]; memset(keys, 0, sizeof keys); memset(stage, 0xff, sizeof stage);
     prog_keys_t *k = pk_get(p, 0);
@@ -2514,10 +2553,6 @@ NVN(nvnCommandBufferBindProgram, void, NVNcommandBuffer *c, const NVNprogram *p,
                 if (stage[i] == 0xff && mapped) {
                     int st = prog_stage_index_parts(ctl, nctl, (const void *)(uintptr_t)sd->data, ncode);
                     if (st >= 0) { stage[i] = (uint8_t)st; completed = 1; }
-#if defined(__APPLE__)
-    // Only old recordings may still need to populate the snapshot from the address table.
-    if (o->serial && nvn_prog_snap_get(o->serial, NULL, NULL, NULL)) return;
-#endif
                 }
                 if (((kok >> i) & 1) == 0) {
                     // key 在 SetShaders 没算出来：用当时的 code + 自持 control 补算（与 keys_hash 同一字节顺序）。

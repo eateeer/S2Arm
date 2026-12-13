@@ -40,6 +40,7 @@ int dm_gfx_session_stopping(void);
 #endif
 
 uint64_t s2a_npdm_program_id(void);
+const char *s2a_main_build_id(void);
 void s2a_backtrace(uint64_t fp);
 
 // ---------- 每款参数：随包的 <游戏数据>/shaders/direct/game.tsv（host/game_tsv.h）----------
@@ -524,6 +525,25 @@ void *h_nvnBootstrapLoader(const char *name);   // graphics/nvn/gfx/nvn/hle_nvn.
 // 着色器库 / 表 / 管线清单的位置：游戏第一次调 nvnBootstrapLoader 时定（不是重定位时：iOS 上 S2A_GAME_DATA 由 host_main.c 在装载之后才设缺省，
 //   重定位时读到的是空，直连层退回自己的缺省路径找不到映射表直接 FATAL——10-24 真机首局）。直连层读这些变量在 Metal 初始化时，晚于这里
 static char g_dp_gd[1100]; static int g_dp_from_gd;   // 首局着色器库路径是不是由游戏数据目录推出来的、推的根（多程序合集切换按它换到 programs/<n>）
+#if TARGET_OS_OSX
+void s2a_mac_profile_defaults(void) {
+    // A local profile is tied to the exact executable. Keep the user's recorded list
+    // writable and independent so future visits can add pipelines the profile missed.
+    const char *build = s2a_main_build_id();
+    if (build && *build && strspn(build, "0123456789abcdefABCDEF") == strlen(build)) {
+        NSString *name = [NSString stringWithFormat:@"%016llX-%s", (unsigned long long)s2a_npdm_program_id(), build];
+        NSString *profile = [NSBundle.mainBundle pathForResource:name ofType:@"tsv" inDirectory:@"PipelineProfiles"];
+        if (profile) {
+            setenv("DM_NVN_PSO_PROFILE", profile.fileSystemRepresentation, 0);
+            // The opening pipelines fit in the first second. Compile the rest during game loading.
+            setenv("DM_PSO_PREPARE_MAX_MS", "1000", 0);
+            setenv("DM_PSO_BG_THREADS", "5", 0);
+            setenv("DM_NVN_UNBIND_DEFER", "1", 0);
+            setenv("S2A_ADAPTIVE_RES", "1", 0);
+        }
+    }
+}
+#endif
 static void direct_paths(void) {
     char p[1300]; const char *gd = getenv("S2A_GAME_DATA");
 #if !TARGET_OS_IPHONE

@@ -9227,12 +9227,18 @@ static FILE *pso_user_file(void) {
 // The lines already recorded (the seed manifest beside the shader map, then this machine's pso_user.tsv): read once. warm_start reads them on a background queue,
 //   so the first pipeline the submit thread records no longer reads them there (1 MB / 2280 lines took 5 ms on an M5 Max, 10 MB 43 ms; 11-13). A record before
 //   that read is done waits for it in dispatch_once, as it read them itself before
+static NSString *local_pso_profile(void) {
+    const char *path = getenv("DM_NVN_PSO_PROFILE");
+    return path && *path ? @(path) : nil;
+}
 static dispatch_once_t g_pso_user_seen_once;
 static void pso_user_seen_load(void) {
     dispatch_once(&g_pso_user_seen_once, ^{ @autoreleasepool {
         NSMutableSet<NSString *> *seen = [NSMutableSet set];
         NSString *seed = g_shmap_path ? [g_shmap_path.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_manifest.tsv"] : nil;
-        NSMutableArray<NSString *> *paths = [NSMutableArray array]; if (seed) [paths addObject:seed]; NSString *user = pso_user_path(); if (user) [paths addObject:user];
+        NSMutableArray<NSString *> *paths = [NSMutableArray array]; if (seed) [paths addObject:seed];
+        NSString *profile = local_pso_profile(); if (profile) [paths addObject:profile];
+        NSString *user = pso_user_path(); if (user) [paths addObject:user];
         for (NSString *path in paths) { NSString *txt = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
             for (NSString *old in [txt componentsSeparatedByString:@"\n"]) if (old.length && ![old hasPrefix:@"#"]) [seen addObject:old]; }
         g_pso_user_seen = seen; } });
@@ -12018,6 +12024,11 @@ static uint32_t advb_mode(const pso_key *k, uint32_t pb) { uint32_t a = pb & pso
 static NSNumber *fs_pb_key(uint32_t pb, uint32_t need, uint32_t mode, int at, int msoff) {   // fs->at_fns key of one specialization (fs_pb_fn makes it, fs_pb_peek only looks)
     return @((uint64_t)pb << 56 | (uint64_t)(need & 0xffffffu) << 16 | (uint64_t)mode << 8 | (uint64_t)(at << 1 | (msoff != 0)) | 1ull << 63);
 }
+static MTLFunctionConstantValues *pb_constants(uint32_t pb) {
+    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new]; bool on = true;
+    for (int i = 0; i < 8; i++) if (pb >> i & 1) [cv setConstantValue:&on type:MTLDataTypeBool withName:[NSString stringWithFormat:@"s2a_pb%d_c", i]];
+    return cv;
+}
 static id<MTLFunction> fs_pb_fn(NvShader *fs, int at, int msoff, uint32_t need, uint32_t pb, uint32_t mode) {
     id<MTLLibrary> lib = fs->has_atms ? fs->at_lib : fs->plib;
     NSString *name = fs->has_atms ? fs->at_main : fs->fn.name;
@@ -12027,8 +12038,7 @@ static id<MTLFunction> fs_pb_fn(NvShader *fs, int at, int msoff, uint32_t need, 
     NSNumber *key = fs_pb_key(pb, need, mode, at, msoff);
     os_unfair_lock_lock(&g_atfn_lock); id f = fs->at_fns[key]; os_unfair_lock_unlock(&g_atfn_lock);
     if (f) return f == NSNull.null ? nil : f;
-    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new]; bool on = true;
-    for (int i = 0; i < 8; i++) if (pb >> i & 1) [cv setConstantValue:&on type:MTLDataTypeBool withName:[NSString stringWithFormat:@"s2a_pb%d_c", i]];
+    MTLFunctionConstantValues *cv = pb_constants(pb);
     int has_at = mode ? afc[@"S2A_AT"] != nil : fs->has_atms, has_fu = mode ? afc[@"S2A_FU"] != nil : fs->fout_fc;
     if (has_at && at) { int32_t a = at; [cv setConstantValue:&a type:MTLDataTypeInt withName:@"S2A_AT"]; }
     if (has_at && msoff) { bool b = true; [cv setConstantValue:&b type:MTLDataTypeBool withName:@"S2A_MSOFF"]; }
@@ -12556,10 +12566,13 @@ static void spec_probe_color(id p, MTLRenderPipelineDescriptor *d, int unspec) A
 static struct { uint64_t n, skipped, failed, base_ns, spec_ns, full_ns; } g_sp;   // 只在探针串行队列上写
 // 函数按库 + 名字给 Metal 4；声明了函数常量的（这款游戏的片元多数是）要套一层特化描述、常量取默认值，否则建管线时校验直接 abort（11-14 第一局探针）。
 //   要不要套看库里按名字取出的原函数：shader_load 已把 o->fn 换成特化后的函数，特化后的函数常量表是空的，按它判会漏套（11-14 第二局探针同样 abort）
-static id spec_probe_fn(id<MTLLibrary> lib, id<MTLFunction> f) API_AVAILABLE(macos(26.0), ios(26.0)) {
+static id spec_function(id<MTLLibrary> lib, id<MTLFunction> f, uint32_t pb) API_AVAILABLE(macos(26.0), ios(26.0)) {
     id l = [MTL4LibraryFunctionDescriptor new]; [l setLibrary:lib]; [l setName:f.name];
-    if (![lib newFunctionWithName:f.name].functionConstantsDictionary.count) return l;
-    id sp = [MTL4SpecializedFunctionDescriptor new]; [sp setFunctionDescriptor:l]; [sp setConstantValues:[MTLFunctionConstantValues new]]; return sp;
+    if (!pb && ![lib newFunctionWithName:f.name].functionConstantsDictionary.count) return l;
+    id sp = [MTL4SpecializedFunctionDescriptor new]; [sp setFunctionDescriptor:l]; [sp setConstantValues:pb_constants(pb)]; return sp;
+}
+static id spec_probe_fn(id<MTLLibrary> lib, id<MTLFunction> f) API_AVAILABLE(macos(26.0), ios(26.0)) {
+    return spec_function(lib, f, 0);
 }
 // 完整建用的 Metal 4 描述：照真实描述逐项带过来（单测直接查这里，探针的完整建要和真实那条是同一条管线，计时才可比）
 // Metal 4 渲染描述的唯一建法（探针完整建、混合管线拉取版共用，nvn_hybrid.inc 不直接碰 Metal 4 符号：tools/mtl4_baseline.txt 棘轮）：
@@ -12669,7 +12682,7 @@ static _Atomic uint64_t g_fu_yield_n, g_fu_yield_ns;
 static _Atomic int g_fu_yield_in;   // 只读计数（单测按事件判、不量墙钟，t_nvn_warmbump ④）：此刻正在让路的预热工人数。不改行为
 static int fu_yield_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_PSO_FU_YIELD"); v = !(e && !strcmp(e, "0")); } return v; }
 static uint64_t g_pp_wait_n;   // 只读计数（单测按事件判、不量墙钟，t_nvn_smg3_stall）：pso_pend_take 进入「等后台编完」的次数（g_pp_mu 下改）。不改行为
-static id<MTLRenderPipelineState> pso_pend_take(const pso_key *k, int *timed_out, int may_skip) {   // Called by the submit thread: if it is in the table, wait for it to finish compiling and take it; otherwise return nil. *timed_out: 1 = past its own limit (late), 2 = the frame's budget ran out
+static id<MTLRenderPipelineState> pso_pend_take_with_base(const pso_key *k, int *timed_out, int may_skip, const pbase_key *watch) {   // Called by the submit thread: if it is in the table, wait for it to finish compiling and take it; otherwise return nil. *timed_out: 1 = past its own limit (late), 2 = the frame's budget ran out
     pthread_mutex_lock(&g_pp_mu);
     // may_skip = 0 (skip_safe: a draw whose target keeps content across frames, or one a shader writes storage in): no limit and no budget, it waits until the pipeline is compiled.
     //   Super Mario Odyssey's Mac cold start (10-27): the system compiler was slow, the frame budget skipped 2048 draws in 4 frames, among them the temporal anti-aliasing / exposure
@@ -12686,7 +12699,24 @@ static id<MTLRenderPipelineState> pso_pend_take(const pso_key *k, int *timed_out
     }
     if (at >= 0) { blk = !g_pp[at].done; if (blk) { DM_BLOCK_BEGIN(); g_pp_wait_n++; } uint64_t w0 = bp_now();
         struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += ms / 1000; dl.tv_nsec += (long)(ms % 1000) * 1000000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
-        while (!g_pp[at].done) if (ms ? pthread_cond_timedwait(&g_pp_cv, &g_pp_mu, &dl) == ETIMEDOUT : pthread_cond_wait(&g_pp_cv, &g_pp_mu)) break;
+        while (!g_pp[at].done) {
+            if (watch && hybrid_ready(watch)) {
+                // 精确任务留在表里供下一笔取。特化失败仍沿用原截止时间，既不多给预算也不重试。
+                pthread_mutex_unlock(&g_pp_mu);
+                DM_BLOCK_END();
+                ps = hybrid_get(k, (__bridge NvShader *)k->vs, (__bridge NvShader *)k->fs);
+                if (ps) {
+                    g_pp_bud_ns += bp_now() - w0;
+                    g_pso_pull = 1;
+                    return ps;
+                }
+                watch = NULL;
+                pthread_mutex_lock(&g_pp_mu);
+                DM_BLOCK_BEGIN();
+                continue;
+            }
+            if (ms ? pthread_cond_timedwait(&g_pp_cv, &g_pp_mu, &dl) == ETIMEDOUT : pthread_cond_wait(&g_pp_cv, &g_pp_mu)) break;
+        }
         if (blk) g_pp_bud_ns += bp_now() - w0;
         if (blk && !may_skip && bp_now() - w0 > (uint64_t)pso_wait_ms() * 1000000ull) { static unsigned n; if (n++ < 8) MLOG("【红】 a draw that cannot be skipped (its target keeps content across frames) waited %.0f ms for its pipeline to compile%s", (bp_now() - w0) / 1e6, g_pp[at].done ? "" : ": past DM_NVN_PSO_UNSAFE_WAIT_MS, skipped after all (the picture may be wrong until the pipeline arrives)"); }
         if (g_pp[at].done) { ps = g_pp[at].ps; g_pp[at].ps = nil; g_pp[at].used = 0; }
@@ -12695,6 +12725,9 @@ static id<MTLRenderPipelineState> pso_pend_take(const pso_key *k, int *timed_out
     pthread_mutex_unlock(&g_pp_mu);
     if (blk) DM_BLOCK_END();   // take the core back only after unlocking: its holder may be waiting for this lock
     return ps;
+}
+static id<MTLRenderPipelineState> pso_pend_take(const pso_key *k, int *timed_out, int may_skip) {
+    return pso_pend_take_with_base(k, timed_out, may_skip, NULL);
 }
 static int pso_pend_state(const pso_key *k) {   // 2 compiled in the background / 1 compiling / 0 not in the table (first_skip_ok)
     pthread_mutex_lock(&g_pp_mu); int at = pso_pend_find(k), st = at < 0 ? 0 : g_pp[at].done ? 2 : 1; pthread_mutex_unlock(&g_pp_mu); return st;
@@ -13012,9 +13045,10 @@ static void *pso_get_vs_ptr(NvProg *pr, NvShader *vs) {   // borrowed: g_pso hol
         if (vp_ask(pr->gp, vs, pso_pair_miss(vs, fs))) { PSO_WHY("the vertex stage %s's padded variant is being made", vs->key); return NULL; }   // not failed: the next draw asks again
         hm_put_id(&g_pso_fail, &k, NSNull.null); PSO_WHY("the vertex stage %s does not write a user(locn) the fragment reads", vs->key); return NULL; }
     // 混合管线（nvn_hybrid.inc）：精确管线后台编着、这一笔用拉取管线先画——比跳过（少画一帧）和当场等都好。拉取基础管线还没建好就照旧往下走（跳过或等）
+    pbase_key watch = {0};
     if (!g_pso_lmap && !ms_fn && !g_pso_fsfn && !k.fc && vs == pr->sh[0] && vs->has_pull && hybrid_on()) {
         if (!pso_pend_state(&k)) pso_pend_kick(&k, vs, fs);
-        if (pso_pend_state(&k) != 2) { __unsafe_unretained id<MTLRenderPipelineState> h = hybrid_get(&k, vs, fs); if (h) { g_pso_pull = 1; PSO_WHY("drawn with the pulling pipeline while its own compiles"); return (__bridge void *)h; }
+        if (pso_pend_state(&k) != 2) { __unsafe_unretained id<MTLRenderPipelineState> h = hybrid_probe(&k, vs, fs, &watch); if (h) { g_pso_pull = 1; PSO_WHY("drawn with the pulling pipeline while its own compiles"); return (__bridge void *)h; }
             hy_why_note(g_hy_last); } }
     else hy_why_note(g_pso_lmap ? HYW_LMAP : ms_fn ? HYW_MSFN : g_pso_fsfn ? HYW_FSFN : k.fc ? HYW_FC : vs != pr->sh[0] ? HYW_NOTVS0 : !vs->has_pull ? HYW_NOPULL : HYW_OFF);   // 首遇没顶上：按原因记（nvn_hybrid.inc hy_why_note）
     if (!g_pso_lmap && !ms_fn && !g_pso_fsfn && first_skip_ok(&k, vs, fs)) { PSO_WHY("compiling in the background (first-use skip)"); return NULL; }   // S2Arm first-use skip: no stand-in, the full pipeline compiles in the background (draw counts it)
@@ -13031,7 +13065,19 @@ static void *pso_get_vs_ptr(NvProg *pr, NvShader *vs) {   // borrowed: g_pso hol
     }
     int fu_cls = fu_list_class(&k, vs, fs);   // 分类取开始等的那一刻（#1001）
     atomic_fetch_add(&g_fu_waiting, 1); int fu_busy0 = atomic_load(&g_warm_busy); uint64_t fu_t0 = bp_now(), fu_take = 0, fu_build = 0;
-    ps = g_pso_lmap || ms_fn ? nil : pso_pend_take(&k, &pp_late, may_skip);
+    if (watch.vf && local_pso_profile()) ps = pso_pend_take_with_base(&k, &pp_late, may_skip, &watch);
+    else ps = g_pso_lmap || ms_fn ? nil : pso_pend_take(&k, &pp_late, may_skip);
+    if (g_pso_pull) {
+        atomic_fetch_sub(&g_fu_waiting, 1);
+        uint64_t elapsed = bp_now() - bt;
+        g_bp_pso_n++; g_bp_pso_ns += elapsed; fe_sync_note(elapsed);
+        fu_cls_note(fu_cls, elapsed, -1);
+        static uint64_t served;
+        if (++served <= 8 || !(served & (served - 1)))
+            MLOG("hybrid pipelines: base ready during wait #%llu after %.1f ms, exact compile still queued", (unsigned long long)served, elapsed / 1e6);
+        PSO_WHY("pulling pipeline became ready during the wait");
+        return (__bridge void *)ps;
+    }
     fu_take = bp_now() - fu_t0;
     if (!ps && !pp_late && may_skip && !g_pso_lmap && !ms_fn && !g_pso_fsfn && !pso_budget_left_ms()) { atomic_fetch_sub(&g_fu_waiting, 1); pso_budget_skip_note(); g_first_skipped = 1; PSO_WHY("no pipeline wait budget left this frame"); return NULL; }   // not queued (table full / refused) and no budget left: no synchronous build either
     if (pp_late) {   // still compiling past the limit (pso_wait_ms): skip this draw, keep the compile queued; a synchronous build here would queue behind the same compiler service
@@ -13245,17 +13291,59 @@ static NSMutableArray<NSArray<NSString *> *> *g_pairpre_live, *g_pairpre_boot;  
 static os_unfair_lock g_pairpre_lk = OS_UNFAIR_LOCK_INIT;
 static dispatch_queue_t g_pairpre_q[PAIRPRE_LANES];
 static _Atomic uint64_t g_pairpre_n, g_pairpre_hit;
-static void pairpre_run(NSArray<NSString *> *ks) {
+// 基础管线不绑定顶点布局或颜色格式。只预测历史中占多数的混合掩码，
+// 每对最多补一条，实际绘制仍按完整状态和片元输出重新查键。
+static _Atomic uint32_t g_pairpre_blend;
+static NSSet<NSString *> *g_pairpre_known;   // g_pairpre_lk
+static uint32_t pairpre_majority(const unsigned counts[256], unsigned total) {
+    if (total >= 8) for (unsigned i = 1; i < 256; i++) if (counts[i] > total / 2) return i;
+    return 0;
+}
+static void pairpre_key(pso_key *k, NvShader *vs, NvShader *fs, uint32_t mask) {
+    memset(k, 0, sizeof *k);
+    k->vs = (__bridge void *)vs; k->fs = (__bridge void *)fs;
+    k->samples = 1; k->chmask = 0xffffffffu;
+    k->cfmt[0] = MTLPixelFormatRGBA8Unorm;
+    if (mask) {
+        if (fs->rf.color_known) mask &= fs->rf.color_mask;
+        mask &= fs_pb_avail(fs);
+        k->blend_en = mask;
+        for (int i = 0; i < 8; i++) if (mask >> i & 1) k->cfmt[i] = MTLPixelFormatRGBA16Float;
+    }
+    pso_key_norm(k, vs, fs, 0);
+}
+static void pairpre_run(NSArray<NSString *> *ks, int live) {
     shmap_load();
     NSString *vk = nil, *fk = nil;
     for (NSString *k in ks) { NSString *st = shmap_stage(k); int s_ = st ? stage_of(st) : -1; if (s_ == 0 && !vk) vk = k; else if (s_ == 1 && !fk) fk = k; }
     if (!vk || !fk) return;
     NSString *vkb = [vk stringByAppendingString:@"_b"], *fkb = [fk stringByAppendingString:@"_b"];
+    // 读区域时的登记早于 prog_get。此时只提级已知的精确状态，不猜顶点布局和混合状态。
+    int early = live && ks.count == 2 && local_pso_profile() != nil;
+    if (early) {
+        warm_bump(vkb.UTF8String, fkb.UTF8String);
+        cloud_od_bump(vkb.UTF8String, fkb.UTF8String);
+        NSString *key = [NSString stringWithFormat:@"%@|%@", vkb, fkb];
+        os_unfair_lock_lock(&g_pairpre_lk);
+        int known = [g_pairpre_known containsObject:key];
+        os_unfair_lock_unlock(&g_pairpre_lk);
+        if (known) return;   // 已有精确管线的组合不抢编译服务。
+    }
     if (!shader_loadable(vkb) || !shader_loadable(fkb)) return;
     NvShader *vs = shader_load(vkb, 0, 0), *fs = vs ? shader_load(fkb, 1, 0) : nil;
     if (!vs || !fs) return;
-    pso_key k; memset(&k, 0, sizeof k); k.vs = (__bridge void *)vs; k.fs = (__bridge void *)fs; k.cfmt[0] = (uint32_t)MTLPixelFormatRGBA8Unorm; k.samples = 1; k.chmask = 0xffffffffu;
-    pso_key_norm(&k, vs, fs, 0);
+    pso_key k;
+    if (early && vs->has_pull && !atomic_load(&g_warm_running) && !atomic_load(&g_fu_waiting) &&
+        !atomic_load(&g_shpre_stopping) && pso_pair_ok(vs, fs, 0)) {
+        pairpre_key(&k, vs, fs, atomic_load(&g_pairpre_blend));
+        static _Atomic uint64_t ready;
+        if (hybrid_prebuild(&k, vs, fs) == 1) {
+            uint64_t count = atomic_fetch_add(&ready, 1) + 1;
+            if (!(count & (count - 1))) MLOG("program registration: %llu live pulling bases prepared", (unsigned long long)count);
+        }
+        return;
+    }
+    pairpre_key(&k, vs, fs, 0);
     int r = hybrid_prefetch(&k, vs, fs);
     if (r < 0) return;   // 已有 / 已查过 / 这对不走混合管线
     uint64_t m = atomic_fetch_add(&g_pairpre_n, 1) + 1, h = r ? atomic_fetch_add(&g_pairpre_hit, 1) + 1 : atomic_load(&g_pairpre_hit);
@@ -13265,12 +13353,12 @@ static void pairpre_run(NSArray<NSString *> *ks) {
 static void pairpre_tick(void) {
     for (;;) {
         if (atomic_load(&g_shpre_stopping)) return;
-        NSArray<NSString *> *ks = nil; int wait = 0;
+        NSArray<NSString *> *ks = nil; int wait = 0, live = 0;
         os_unfair_lock_lock(&g_pairpre_lk);
-        if (g_pairpre_live.count) { ks = g_pairpre_live.lastObject; [g_pairpre_live removeLastObject]; }
+        if (g_pairpre_live.count) { live = 1; ks = g_pairpre_live.lastObject; [g_pairpre_live removeLastObject]; }
         else if (g_pairpre_boot.count) { if (atomic_load(&g_warm_running)) wait = 1; else { ks = g_pairpre_boot.lastObject; [g_pairpre_boot removeLastObject]; } }
         os_unfair_lock_unlock(&g_pairpre_lk);
-        if (ks) { @autoreleasepool { pairpre_run(ks); } return; }
+        if (ks) { @autoreleasepool { pairpre_run(ks, live); } return; }
         if (!wait) return;
         usleep(50000);
     }
@@ -13400,7 +13488,7 @@ static NSArray<WarmTask *> *warm_parse(NSArray<NSString *> *paths, long *lines) 
 //   游戏读档装载场景时先登记着色器程序（ProgramSetShaders，见上面 prog 登记处）、几秒后才画第一帧：登记那一刻按（顶点键，片元键）在清单里查到这对的 R 行，
 //   放进急件队列；工人领下一行时先领急件（warm_pick）。每行一个「已领」标记，急件和顺序两条路谁先领谁编，不重复编；在编的同键首遇照旧由 par_render 在途合并
 static os_unfair_lock g_wu_lock = OS_UNFAIR_LOCK_INIT;
-static NSDictionary<NSString *, NSArray<NSNumber *> *> *g_wu_pairs;   // "顶点键|片元键" → R 行下标；nil = 当前没有在跑的预热
+static NSMutableDictionary<NSString *, NSMutableArray<NSNumber *> *> *g_wu_pairs;   // "顶点键|片元键" → R 行下标；nil = 当前没有在跑的预热
 static NSMutableArray<NSNumber *> *g_wu_q;                             // 急件下标（先进先出）
 static _Atomic(uint8_t) *g_wu_claim; static long g_wu_n;                // 每行「已领」标记
 static NSDictionary<NSData *, NSNumber *> *g_wu_rows;               // R 行的种子键（pso_skey）→ 下标：首遇等待分类用（fu_list_class），预热结束后保留
@@ -13408,10 +13496,24 @@ static _Atomic uint64_t g_wu_bumped, g_wu_taken;                        // 放�
 static void warm_urgent_index(NSArray<WarmTask *> *tasks) {
     NSMutableDictionary<NSString *, NSMutableArray<NSNumber *> *> *m = [NSMutableDictionary dictionary];
     NSMutableDictionary<NSData *, NSNumber *> *rows = [NSMutableDictionary dictionary];
+    unsigned counts[256] = {0}, total = 0;
+    int predict = local_pso_profile() != nil;
     for (NSUInteger i = 0; i < tasks.count; i++) { WarmTask *t = tasks[i]; if (t->kind != 1 && t->kind != 4) continue;
         NSString *k = [NSString stringWithFormat:@"%@|%@", t->vkey, t->fkey ?: @""];
         NSMutableArray *a = m[k]; if (!a) m[k] = a = [NSMutableArray array]; [a addObject:@(i)];
-        for (NSData *r in t->rs) if (!rows[r]) rows[r] = @(i); }
+        for (NSData *r in t->rs) if (!rows[r]) {
+            rows[r] = @(i);
+            if (!predict || t->kind != 1 || r.length != sizeof(pso_skey)) continue;
+            pso_skey sk; [r getBytes:&sk length:sizeof sk];
+            if (sk.merged || sk.fz || sk.k.samples > 1 || sk.k.fc || sk.k.at || sk.k.msoff || pso_pb_adv_mask(&sk.k)) continue;
+            counts[pso_pb_want(&sk.k, 0)]++; total++;
+        }
+    }
+    uint32_t mask = pairpre_majority(counts, total);
+    NSSet *known = predict ? [NSSet setWithArray:m.allKeys] : nil;
+    os_unfair_lock_lock(&g_pairpre_lk); g_pairpre_known = known; os_unfair_lock_unlock(&g_pairpre_lk);
+    atomic_store(&g_pairpre_blend, mask);
+    if (mask) MLOG("program registration: predict blend mask %#x for new pairs (%u of %u eligible pipelines)", mask, counts[mask], total);
     _Atomic(uint8_t) *c = calloc(tasks.count ? tasks.count : 1, sizeof *c);
     os_unfair_lock_lock(&g_wu_lock); free((void *)g_wu_claim); g_wu_claim = c; g_wu_n = (long)tasks.count; g_wu_pairs = m; g_wu_rows = rows; g_wu_q = [NSMutableArray array]; os_unfair_lock_unlock(&g_wu_lock);
 }
@@ -13447,7 +13549,9 @@ static void warm_bump(const char *vk, const char *fk) {
     if (!vk) return;
     NSString *k = [NSString stringWithFormat:@"%s|%s", vk, fk ? fk : ""]; uint64_t added = 0;
     os_unfair_lock_lock(&g_wu_lock);
+    // 登记和首绘都能提级。工人领行前已入队的任务不能再插一次。
     NSArray<NSNumber *> *rows = g_wu_pairs[k];
+    if (rows) [g_wu_pairs removeObjectForKey:k];
     for (NSNumber *r in rows) if (r.longValue < g_wu_n && !atomic_load(&g_wu_claim[r.longValue])) { [g_wu_q addObject:r]; added++; }
     os_unfair_lock_unlock(&g_wu_lock);
     if (added) { uint64_t n = atomic_fetch_add(&g_wu_bumped, added) + added;
@@ -13550,7 +13654,8 @@ static void warm_task_base(WarmTask *t) {
             [row getBytes:&sk length:sizeof sk];
             if (sk.fz || sk.merged) continue;
             pso_key k = sk.k; k.vs = (__bridge void *)vs; k.fs = (__bridge void *)fs; k.fsfn = NULL; pso_key_norm(&k, vs, fs, sk.merged);
-            hybrid_prebuild(&k, vs, fs);
+            // 启动清单已含精确状态，避免对数千条已知混合管线再编一遍基础版本。
+            if (!pso_pb_eff(&k, fs, 0, 0)) hybrid_prebuild(&k, vs, fs);
         }
     }
 }
@@ -13825,6 +13930,8 @@ static NSArray<NSString *> *warm_paths(int say) {
     // 云端管线种子（11-25：手机直导 .s2arm 不经电脑出包，包里的种子表是导出那一刻的、常为空表）：App 导入 / 首次开这一款时按程序号取云端统一包
     //   g/<号> 的管线种子（ios/cloud_seed.m），原样存在本机清单旁的 pso_cloud.tsv。11-29 #1842 起不进这里的整张预热（全体玩家的并集：iPad 上一款大型开放世界游戏（01007EF00011E000）8.7 万行，
     //   后台编 231 秒、常驻 3 万条管线、实占 +1.4 GB、长帧）：warm_start 把它读成按需表（cloud_od_load），游戏登记哪一对着色器才建那一对的行
+    NSString *profile = local_pso_profile();
+    if (profile && [NSFileManager.defaultManager fileExistsAtPath:profile]) [all addObject:profile];
     if (user && [NSFileManager.defaultManager fileExistsAtPath:user]) [all addObject:user];
     else if (say) MLOG("pipeline prewarm: this device's user list %s%s", user ? "does not exist yet: " : "has no path (neither DM_PSO_USER nor DM_SAVE is set)", user ? user.UTF8String : "");
     return all.count ? all : nil;

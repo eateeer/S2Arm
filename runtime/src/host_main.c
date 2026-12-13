@@ -399,6 +399,11 @@ static int host_run(int argc, char **argv) {
     // 诊断钩子（diag_brk.c，S2A_DIAG_DELAY / S2A_DIAG_STAMP / S2A_DIAG_DUMP 设了才装，只 Mac）
     { void s2a_diag_brk_arm(void); s2a_diag_brk_arm(); }
     LOG("主程序构建号 %s", s2a_main_build_id());
+#if TARGET_OS_OSX
+    // 服务层初始化时已读取环境变量，等到 Metal 首次加载再设置会错过文件限速选项。
+    void s2a_mac_profile_defaults(void) __attribute__((weak));
+    if (s2a_gfx_mode() == S2A_GFX_DIRECT && s2a_mac_profile_defaults) s2a_mac_profile_defaults();
+#endif
     // 即时存档恢复（S2A_SNAP_RESTORE=<快照目录>）：布局已定、服务层还没起、没碰存档目录——先核清单，不符当场拒绝退出
     { const char *s2a_snap_path(const char *); const char *sr = s2a_snap_path(getenv("S2A_SNAP_RESTORE")); if (sr && *sr) { int s2a_snap_restore_check(const char *);
         void s2a_snap_result_note(int); if (s2a_snap_restore_check(sr)) { s2a_snap_result_note(0);
